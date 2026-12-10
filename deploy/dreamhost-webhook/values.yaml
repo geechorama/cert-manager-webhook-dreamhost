@@ -13,8 +13,8 @@ certManager:
   serviceAccountName: cert-manager
 
 image:
-  repository: ghcr.io/nprzy/cert-manager-webhook-dreamhost
-  tag: 0.2.4
+  repository: ghcr.io/geechorama/cert-manager-webhook-dreamhost
+  tag: 0.3.0
   pullPolicy: IfNotPresent
 
 nameOverride: ""
