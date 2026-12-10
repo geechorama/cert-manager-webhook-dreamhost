@@ -7,21 +7,21 @@ IMAGE_TAG := "latest"
 
 OUT := $(shell pwd)/_out
 
-KUBEBUILDER_VERSION=1.30.0
+# Kubernetes version of the etcd/kube-apiserver/kubectl binaries the
+# conformance test runs against, fetched by setup-envtest. (The old
+# go.kubebuilder.io/test-tools download URL no longer works.)
+ENVTEST_K8S_VERSION ?= 1.30.x
+SETUP_ENVTEST ?= sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.22
 
 HELM_FILES := $(shell find deploy/dreamhost-webhook)
 
-test: _test/kubebuilder-$(KUBEBUILDER_VERSION)-$(OS)-$(ARCH)/etcd _test/kubebuilder-$(KUBEBUILDER_VERSION)-$(OS)-$(ARCH)/kube-apiserver _test/kubebuilder-$(KUBEBUILDER_VERSION)-$(OS)-$(ARCH)/kubectl
-	TEST_ASSET_ETCD=_test/kubebuilder-$(KUBEBUILDER_VERSION)-$(OS)-$(ARCH)/etcd \
-	TEST_ASSET_KUBE_APISERVER=_test/kubebuilder-$(KUBEBUILDER_VERSION)-$(OS)-$(ARCH)/kube-apiserver \
-	TEST_ASSET_KUBECTL=_test/kubebuilder-$(KUBEBUILDER_VERSION)-$(OS)-$(ARCH)/kubectl \
+.PHONY: test
+test: | _test
+	ASSETS="$$($(GO) run $(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(shell pwd)/_test/envtest -p path)" && \
+	TEST_ASSET_ETCD=$$ASSETS/etcd \
+	TEST_ASSET_KUBE_APISERVER=$$ASSETS/kube-apiserver \
+	TEST_ASSET_KUBECTL=$$ASSETS/kubectl \
 	$(GO) test -cover -covermode=atomic --coverprofile=./_test/coverage.out -v -coverpkg=./... ./...
-
-_test/kubebuilder-$(KUBEBUILDER_VERSION)-$(OS)-$(ARCH).tar.gz: | _test
-	curl -fsSL https://go.kubebuilder.io/test-tools/$(KUBEBUILDER_VERSION)/$(OS)/$(ARCH) -o $@
-
-_test/kubebuilder-$(KUBEBUILDER_VERSION)-$(OS)-$(ARCH)/etcd _test/kubebuilder-$(KUBEBUILDER_VERSION)-$(OS)-$(ARCH)/kube-apiserver _test/kubebuilder-$(KUBEBUILDER_VERSION)-$(OS)-$(ARCH)/kubectl: _test/kubebuilder-$(KUBEBUILDER_VERSION)-$(OS)-$(ARCH).tar.gz | _test/kubebuilder-$(KUBEBUILDER_VERSION)-$(OS)-$(ARCH)
-	tar xfO $< kubebuilder/bin/$(notdir $@) > $@ && chmod +x $@
 
 GOBIN ?= $$($(GO) env GOPATH)/bin
 
@@ -39,7 +39,7 @@ coverage-report: test
 
 .PHONY: clean
 clean:
-	rm -r _test $(OUT)
+	chmod -R u+w _test 2>/dev/null; rm -rf _test $(OUT)
 
 .PHONY: build
 build:
@@ -54,5 +54,5 @@ $(OUT)/rendered-manifest.yaml: $(HELM_FILES) | $(OUT)
             --set image.tag=$(IMAGE_TAG) \
             deploy/dreamhost-webhook > $@
 
-_test $(OUT) _test/kubebuilder-$(KUBEBUILDER_VERSION)-$(OS)-$(ARCH):
+_test $(OUT):
 	mkdir -p $@

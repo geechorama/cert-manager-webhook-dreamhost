@@ -4,12 +4,12 @@ import (
 	"fmt"
 	"github.com/nprzy/cert-manager-webhook-dreamhost/internal/solvertest"
 	"github.com/stretchr/testify/assert"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"testing"
 
+	"github.com/cert-manager/cert-manager/pkg/acme/webhook/apis/acme/v1alpha1"
 	acmetest "github.com/cert-manager/cert-manager/test/acme"
+	"github.com/nprzy/cert-manager-webhook-dreamhost/internal/dreamhost"
 )
 
 var (
@@ -27,22 +27,10 @@ func TestRunsSuite(t *testing.T) {
 
 	dnssvr := solvertest.NewTestDnsServer(dnsPort)
 
-	apisvr := mockHttpResponse(200, `{"result":"success","data":"record_added"}`, func(r *http.Request) {
-		q := r.URL.Query()
-		assert.Equal(t, expectedKey, q.Get("key"), "API key in request should match expected value")
-		assert.Equal(t, "TXT", q.Get("type"), "Record type in request should be TXT")
-
-		cmd := q.Get("cmd")
-		record := q.Get("record")
-		value := q.Get("value")
-		if cmd == "dns-add_record" {
-			dnssvr.AddTxtRecord(record, value)
-		} else if cmd == "dns-remove_record" {
-			dnssvr.DeleteTxtRecord(record)
-		} else {
-			t.Errorf("API received unexpected cmd %v", cmd)
-		}
-	})
+	apisvr := solvertest.NewFakeAPI(expectedKey)
+	apisvr.TaskPolls = 1
+	apisvr.OnAdd = dnssvr.AddTxtRecord
+	apisvr.OnDelete = func(fqdn string, _ string) { dnssvr.DeleteTxtRecord(fqdn) }
 	defer apisvr.Close()
 	defer dnssvr.Shutdown()
 
@@ -54,7 +42,7 @@ func TestRunsSuite(t *testing.T) {
 	if dnsServer == "" && apiUrl == "" {
 		fmt.Print("Using local API/DNS mocks\n")
 		dnsServer = "127.0.0.1:" + dnsPort
-		apiUrl = apisvr.URL
+		apiUrl = apisvr.Server.URL
 	}
 
 	fixture := acmetest.NewFixture(&dreamHostDnsProviderSolver{baseUrl: apiUrl},
@@ -71,16 +59,29 @@ func TestRunsSuite(t *testing.T) {
 
 }
 
-func mockHttpResponse(status int, body string, validator func(*http.Request)) *httptest.Server {
-	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if validator != nil {
-			validator(r)
+func TestChallengeRecord(t *testing.T) {
+	cases := []struct {
+		zone, fqdn string
+		wantZone   string
+		wantName   string
+		wantErr    string
+	}{
+		{"example.com.", "_acme-challenge.example.com.", "example.com", "_acme-challenge", ""},
+		{"example.com.", "_acme-challenge.www.example.com.", "example.com", "_acme-challenge.www", ""},
+		{"Example.com.", "_acme-challenge.EXAMPLE.com.", "example.com", "_acme-challenge", ""},
+		{"example.com", "_acme-challenge.example.com", "example.com", "_acme-challenge", ""},
+		{"example.com.", "example.com.", "example.com", "@", ""},
+		{"example.com.", "_acme-challenge.notexample.com.", "", "", "is not in zone"},
+		{"example.com.", "_acme-challenge.example.org.", "", "", "is not in zone"},
+		{"", "_acme-challenge.example.com.", "", "", "no resolved zone or FQDN"},
+	}
+	for _, c := range cases {
+		r, err := challengeRecord(&v1alpha1.ChallengeRequest{ResolvedZone: c.zone, ResolvedFQDN: c.fqdn, Key: "k"})
+		if c.wantErr != "" {
+			assert.ErrorContains(t, err, c.wantErr, "zone %q fqdn %q", c.zone, c.fqdn)
+			continue
 		}
-		w.WriteHeader(status)
-		_, err := fmt.Fprint(w, body)
-		if err != nil {
-			panic(err)
-		}
-	}))
-	return svr
+		assert.Nil(t, err, "zone %q fqdn %q", c.zone, c.fqdn)
+		assert.Equal(t, dreamhost.DNSRecordValue{Zone: c.wantZone, Name: c.wantName, RecordType: "TXT", Value: "k"}, r)
+	}
 }

@@ -11,6 +11,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 	"os"
+	"strings"
 
 	extapi "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/client-go/rest"
@@ -89,8 +90,12 @@ func (c *dreamHostDnsProviderSolver) Present(ch *v1alpha1.ChallengeRequest) erro
 		return errors.Wrapf(err, "Failed to create Dream Host client")
 	}
 
-	name := trimTrailingDot(ch.ResolvedFQDN)
-	err = client.CreateRecord(dreamhost.DNSRecordValue{Name: name, RecordType: "TXT", Value: ch.Key}, "")
+	record, err := challengeRecord(ch)
+	if err != nil {
+		klog.Errorf("Invalid challenge request: %v", err)
+		return err
+	}
+	err = client.CreateRecord(context.Background(), record)
 	if err != nil {
 		klog.Errorf("Dreamhost client failed to create DNS record: %v", err)
 		return errors.Wrapf(err, "Dreamhost client failed to create DNS record")
@@ -115,8 +120,12 @@ func (c *dreamHostDnsProviderSolver) CleanUp(ch *v1alpha1.ChallengeRequest) erro
 		return errors.Wrapf(err, "Failed to create Dream Host client")
 	}
 
-	name := trimTrailingDot(ch.ResolvedFQDN)
-	err = client.DeleteRecord(dreamhost.DNSRecordValue{Name: name, RecordType: "TXT", Value: ch.Key}, "")
+	record, err := challengeRecord(ch)
+	if err != nil {
+		klog.Errorf("Invalid challenge request: %v", err)
+		return err
+	}
+	err = client.DeleteRecord(context.Background(), record)
 	if err != nil {
 		klog.Errorf("Dreamhost client failed to delete DNS record: %v", err)
 		return errors.Wrapf(err, "Dreamhost client failed to delete DNS record")
@@ -168,12 +177,25 @@ func (c *dreamHostDnsProviderSolver) loadDreamhostClient(ch *v1alpha1.ChallengeR
 	return dreamhost.NewClient(apiKey, nil, c.baseUrl)
 }
 
-// Remove the trailing "." from a string
-func trimTrailingDot(name string) string {
-	if string(name[len(name)-1:]) == "." {
-		return name[:len(name)-1]
+// challengeRecord builds the TXT record for a challenge. The DreamHost API
+// addresses a record by its zone and a name relative to that zone, with "@"
+// for the zone apex.
+func challengeRecord(ch *v1alpha1.ChallengeRequest) (dreamhost.DNSRecordValue, error) {
+	zone := strings.ToLower(strings.TrimSuffix(ch.ResolvedZone, "."))
+	fqdn := strings.ToLower(strings.TrimSuffix(ch.ResolvedFQDN, "."))
+	if zone == "" || fqdn == "" {
+		return dreamhost.DNSRecordValue{}, fmt.Errorf("challenge has no resolved zone or FQDN (zone %q, FQDN %q)",
+			ch.ResolvedZone, ch.ResolvedFQDN)
 	}
-	return name
+
+	name := "@"
+	if fqdn != zone {
+		if !strings.HasSuffix(fqdn, "."+zone) {
+			return dreamhost.DNSRecordValue{}, fmt.Errorf("%q is not in zone %q", ch.ResolvedFQDN, ch.ResolvedZone)
+		}
+		name = strings.TrimSuffix(fqdn, "."+zone)
+	}
+	return dreamhost.DNSRecordValue{Zone: zone, Name: name, RecordType: "TXT", Value: ch.Key}, nil
 }
 
 // loadConfig is a small helper function that decodes JSON configuration into

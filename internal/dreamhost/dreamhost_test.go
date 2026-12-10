@@ -1,12 +1,32 @@
 package dreamhost
 
 import (
+	"context"
 	"fmt"
-	"github.com/stretchr/testify/assert"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
+
+	"github.com/nprzy/cert-manager-webhook-dreamhost/internal/solvertest"
+	"github.com/stretchr/testify/assert"
 )
+
+const testKey = "apikey123"
+
+var ctx = context.Background()
+
+func testRecord() DNSRecordValue {
+	return DNSRecordValue{Zone: "example.com", Name: "_acme-challenge", RecordType: "TXT", Value: "testValue"}
+}
+
+func newTestClient(t *testing.T, api *solvertest.FakeAPI) *DNSClient {
+	c, err := NewClient(api.APIKey, nil, api.Server.URL)
+	assert.Nil(t, err, "expect NewClient err to be nil")
+	c.TaskPollInterval = time.Millisecond
+	c.TaskWait = time.Second
+	return c
+}
 
 func TestNewClientWithMinimalArgs(t *testing.T) {
 	c, err := NewClient("test123", nil, "")
@@ -30,153 +50,266 @@ func TestNewClientWithInvalidUrl(t *testing.T) {
 }
 
 func TestCreateRecord(t *testing.T) {
-	expectedCmd := "dns-add_record"
-	apiKey := "apikey123"
-	recordValue := DNSRecordValue{"example.com", "TXT", "testValue"}
+	api := solvertest.NewFakeAPI(testKey)
+	defer api.Close()
+	api.TaskPolls = 2
+	c := newTestClient(t, api)
 
-	svr := mockHttpResponse(200, `{"result":"success","data":"record_added"}`, func(r *http.Request) {
+	err := c.CreateRecord(ctx, testRecord())
+	assert.Nil(t, err, "expect CreateRecord err to be nil")
+	assert.Equal(t, []string{"testValue"}, api.Values("example.com", "_acme-challenge"))
+	assert.Equal(t, []string{
+		"GET /v1/dns/example.com",
+		"POST /v1/dns/example.com",
+		"GET /v1/tasks/1",
+		"GET /v1/tasks/1",
+		"GET /v1/tasks/1",
+	}, api.Requests(), "expect a lookup, a create, and task polls until success")
+}
+
+func TestCreateRecordSendsHeaders(t *testing.T) {
+	svr := mockHttpResponse(200, `{"data":[{"name":"_acme-challenge","type":"TXT","value":"testValue"}]}`, func(r *http.Request) {
 		assert.Equal(t, agentString, r.UserAgent(), "expect user agent string to be correct")
-		q := r.URL.Query()
-		assert.Equal(t, apiKey, q.Get("key"), "expect request to have the desired API key")
-		assert.Equal(t, expectedCmd, q.Get("cmd"), "expect request to have the desired command")
-		assert.Equal(t, "json", q.Get("format"), "expect request to have the desired format")
-		assert.Equal(t, recordValue.Name, q.Get("record"), "expect request to reference the desired record name")
-		assert.Equal(t, recordValue.RecordType, q.Get("type"), "expect request to reference the desired record type")
-		assert.Equal(t, recordValue.Value, q.Get("value"), "expect request to reference the desired value")
-		assert.Falsef(t, q.Has("unique_id"), "expect unique_id to not be present. Got %v", q.Get("unique_id"))
+		assert.Equal(t, "Bearer "+testKey, r.Header.Get("Authorization"), "expect the API key as a bearer token")
+		assert.Equal(t, "/v1/dns/example.com", r.URL.Path)
+		assert.Equal(t, "_acme-challenge", r.URL.Query().Get("name"))
+		assert.Equal(t, "TXT", r.URL.Query().Get("type"))
+		assert.False(t, r.URL.Query().Has("key"), "the API key must not be in the URL")
 	})
 	defer svr.Close()
 
-	c, err := NewClient(apiKey, nil, svr.URL)
+	// A base URL without a trailing slash must work too.
+	c, err := NewClient(testKey, nil, svr.URL)
 	assert.Nil(t, err, "expect NewClient err to be nil")
+	assert.Nil(t, c.CreateRecord(ctx, testRecord()))
+}
 
-	err = c.CreateRecord(recordValue, "")
-	assert.Nil(t, err, "expect CreateRecord err to be nil")
+func TestCreateRecordIsIdempotent(t *testing.T) {
+	api := solvertest.NewFakeAPI(testKey)
+	defer api.Close()
+	c := newTestClient(t, api)
+
+	assert.Nil(t, c.CreateRecord(ctx, testRecord()))
+	before := len(api.Requests())
+	assert.Nil(t, c.CreateRecord(ctx, testRecord()), "expect a second CreateRecord to succeed")
+	assert.Equal(t, []string{"GET /v1/dns/example.com"}, api.Requests()[before:], "expect only a lookup the second time")
+	assert.Equal(t, []string{"testValue"}, api.Values("example.com", "_acme-challenge"))
+}
+
+func TestCreateRecordKeepsOtherValues(t *testing.T) {
+	api := solvertest.NewFakeAPI(testKey)
+	defer api.Close()
+	c := newTestClient(t, api)
+
+	other := testRecord()
+	other.Value = "otherValue"
+	assert.Nil(t, c.CreateRecord(ctx, other))
+	assert.Nil(t, c.CreateRecord(ctx, testRecord()))
+	assert.Equal(t, []string{"otherValue", "testValue"}, api.Values("example.com", "_acme-challenge"))
+
+	assert.Nil(t, c.DeleteRecord(ctx, testRecord()))
+	assert.Equal(t, []string{"otherValue"}, api.Values("example.com", "_acme-challenge"),
+		"expect DeleteRecord to remove only the matching value")
+}
+
+func TestCreateRecordAlreadyExistsRace(t *testing.T) {
+	// The lookup finds nothing, but the create is told the record exists.
+	calls := 0
+	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Method == http.MethodGet {
+			_, _ = fmt.Fprint(w, `{"data":[]}`)
+			return
+		}
+		w.WriteHeader(409)
+		_, _ = fmt.Fprint(w, `{"code":"dns_record_already_exists","message":"exists","correlationId":"abc"}`)
+	}))
+	defer svr.Close()
+
+	c, err := NewClient(testKey, nil, svr.URL)
+	assert.Nil(t, err)
+	assert.Nil(t, c.CreateRecord(ctx, testRecord()), "expect dns_record_already_exists to count as success")
+	assert.Equal(t, 2, calls)
+}
+
+func TestCreateRecordTaskFailure(t *testing.T) {
+	api := solvertest.NewFakeAPI(testKey)
+	defer api.Close()
+	api.TaskResult = "failure"
+	c := newTestClient(t, api)
+
+	err := c.CreateRecord(ctx, testRecord())
+	assert.ErrorContains(t, err, `dreamhost task 1 ended with status "failure"`)
+}
+
+func TestCreateRecordDoesNotWaitForSlowTask(t *testing.T) {
+	api := solvertest.NewFakeAPI(testKey)
+	defer api.Close()
+	api.TaskPolls = 1000000
+	c := newTestClient(t, api)
+	c.TaskWait = 20 * time.Millisecond
+
+	start := time.Now()
+	assert.Nil(t, c.CreateRecord(ctx, testRecord()), "expect a still-scheduled task not to be an error")
+	assert.Less(t, time.Since(start), time.Second)
+}
+
+func TestCreateRecordStopsWhenContextIsCancelled(t *testing.T) {
+	api := solvertest.NewFakeAPI(testKey)
+	defer api.Close()
+	api.TaskPolls = 1000000
+	c := newTestClient(t, api)
+	c.TaskPollInterval = time.Minute
+	c.TaskWait = time.Hour
+
+	cancelled, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, c.CreateRecord(cancelled, testRecord()), context.DeadlineExceeded)
 }
 
 func TestDeleteRecord(t *testing.T) {
-	expectedCmd := "dns-remove_record"
-	apiKey := "apikey123"
-	recordValue := DNSRecordValue{"example.com", "TXT", "testValue"}
+	api := solvertest.NewFakeAPI(testKey)
+	defer api.Close()
+	c := newTestClient(t, api)
 
-	svr := mockHttpResponse(200, `{"data":"record_removed","result":"success"}`, func(r *http.Request) {
-		assert.Equal(t, agentString, r.UserAgent(), "expect user agent string to be correct")
-		q := r.URL.Query()
-		assert.Equal(t, apiKey, q.Get("key"), "expect request to have the desired API key")
-		assert.Equal(t, expectedCmd, q.Get("cmd"), "expect request to have the desired command")
-		assert.Equal(t, "json", q.Get("format"), "expect request to have the desired format")
-		assert.Equal(t, recordValue.Name, q.Get("record"), "expect request to reference the desired record name")
-		assert.Equal(t, recordValue.RecordType, q.Get("type"), "expect request to reference the desired record type")
-		assert.Equal(t, recordValue.Value, q.Get("value"), "expect request to reference the desired value")
-		assert.Falsef(t, q.Has("unique_id"), "expect unique_id to not be present. Got %v", q.Get("unique_id"))
-	})
-	defer svr.Close()
-
-	c, err := NewClient(apiKey, nil, svr.URL)
-	assert.Nil(t, err, "expect NewClient err to be nil")
-
-	err = c.DeleteRecord(recordValue, "")
-	assert.Nil(t, err, "expect DeleteRecord err to be nil")
+	assert.Nil(t, c.CreateRecord(ctx, testRecord()))
+	assert.Nil(t, c.DeleteRecord(ctx, testRecord()), "expect DeleteRecord err to be nil")
+	assert.Empty(t, api.Values("example.com", "_acme-challenge"))
 }
 
-func TestCreateRecordWithUniqueId(t *testing.T) {
-	uniqueId := "unique123"
+func TestDeleteRecordUsesCanonicalValue(t *testing.T) {
+	api := solvertest.NewFakeAPI(testKey)
+	defer api.Close()
+	api.QuoteValues = true
+	c := newTestClient(t, api)
 
-	svr := mockHttpResponse(200, `{"result":"success","data":"record_added"}`, func(r *http.Request) {
-		q := r.URL.Query()
-		if actual := q.Get("unique_id"); actual != uniqueId {
-			t.Errorf("Expected cmd to be %v, got %v", uniqueId, actual)
+	assert.Nil(t, c.CreateRecord(ctx, testRecord()))
+	assert.Nil(t, c.DeleteRecord(ctx, testRecord()), "expect DeleteRecord to send the value the list call returned")
+	assert.Empty(t, api.Values("example.com", "_acme-challenge"))
+}
+
+func TestDeleteRecordThatDoesNotExist(t *testing.T) {
+	api := solvertest.NewFakeAPI(testKey)
+	defer api.Close()
+	c := newTestClient(t, api)
+
+	assert.Nil(t, c.DeleteRecord(ctx, testRecord()), "expect deleting a missing record to succeed")
+	assert.Equal(t, []string{"GET /v1/dns/example.com"}, api.Requests(), "expect no DELETE request")
+}
+
+func TestDeleteRecordNotFoundRace(t *testing.T) {
+	// The lookup finds the record, but it is gone by the time of the delete.
+	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_, _ = fmt.Fprint(w, `{"data":[{"name":"_acme-challenge","type":"TXT","value":"testValue"}]}`)
+			return
 		}
-	})
+		w.WriteHeader(404)
+		_, _ = fmt.Fprint(w, `{"code":"dns_record_not_found","message":"gone","correlationId":"abc"}`)
+	}))
 	defer svr.Close()
 
-	c, err := NewClient("apikey123", nil, svr.URL)
-	assert.Nil(t, err, "expect NewClient err to be nil")
-
-	err = c.CreateRecord(DNSRecordValue{"example.com", "TXT", "testValue"}, uniqueId)
-	assert.Nil(t, err, "expect CreateRecord err to be nil")
+	c, err := NewClient(testKey, nil, svr.URL)
+	assert.Nil(t, err)
+	assert.Nil(t, c.DeleteRecord(ctx, testRecord()), "expect dns_record_not_found to count as success")
 }
 
-func TestCreateRecordWithRepeatUniqueId(t *testing.T) {
-	svr := mockHttpResponse(200, `{"data":"unique_id_already_used","result":"error"}`, nil)
+func TestDeleteRecordIgnoresRecordsTheServerShouldHaveFiltered(t *testing.T) {
+	deletes := 0
+	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_, _ = fmt.Fprint(w, `{"data":[
+				{"name":"www","type":"TXT","value":"testValue"},
+				{"name":"_acme-challenge","type":"A","value":"testValue"},
+				{"name":"_acme-challenge","type":"TXT","value":"somethingElse"}]}`)
+			return
+		}
+		deletes++
+		w.WriteHeader(202)
+		_, _ = fmt.Fprint(w, `{"taskId":"1","status":"success"}`)
+	}))
 	defer svr.Close()
 
-	c, err := NewClient("apikey123", nil, svr.URL)
-	assert.Nil(t, err, "expect NewClient err to be nil")
+	c, err := NewClient(testKey, nil, svr.URL)
+	assert.Nil(t, err)
+	assert.Nil(t, c.DeleteRecord(ctx, testRecord()))
+	assert.Equal(t, 0, deletes, "expect no delete when nothing matches name, type and value")
+}
 
-	err = c.CreateRecord(DNSRecordValue{"example.com", "TXT", "testValue"}, "unique123")
-	assert.Nil(t, err, "expect CreateRecord err to be nil")
+func TestWrongApiKey(t *testing.T) {
+	api := solvertest.NewFakeAPI("the-right-key")
+	defer api.Close()
+	c, err := NewClient("the-wrong-key", nil, api.Server.URL)
+	assert.Nil(t, err)
+
+	err = c.CreateRecord(ctx, testRecord())
+	assert.ErrorContains(t, err, "dreamhost API returned HTTP 401 unauthorized")
+	assert.ErrorContains(t, err, "correlation id")
+}
+
+func TestMissingPermissionIsNamed(t *testing.T) {
+	svr := mockHttpResponse(403, `{"code":"forbidden","message":"Missing permission.","correlationId":"abc","requiredPermissions":["dns:read"]}`, nil)
+	defer svr.Close()
+
+	c, err := NewClient(testKey, nil, svr.URL)
+	assert.Nil(t, err)
+	err = c.CreateRecord(ctx, testRecord())
+	assert.ErrorContains(t, err, "HTTP 403 forbidden: Missing permission. (API key needs dns:read)")
 }
 
 func TestCreateRecord500Error(t *testing.T) {
-	expectedErrContent := "dreamhost API returned unexpected status code 500"
-
 	// Provide a payload that looks successful, but send a 500 error code
-	svr := mockHttpResponse(500, `{"result":"success","data":"record_added"}`, nil)
+	svr := mockHttpResponse(500, `{"data":[]}`, nil)
 	defer svr.Close()
 
-	c, err := NewClient("testApiKey", nil, svr.URL)
+	c, err := NewClient(testKey, nil, svr.URL)
 	assert.Nil(t, err, "expect NewClient err to be nil")
 
-	err = c.CreateRecord(DNSRecordValue{"example.com", "TXT", "testValue"}, "")
-	assert.ErrorContains(t, err, expectedErrContent, "expect CreateRecord to return expected error")
+	err = c.CreateRecord(ctx, testRecord())
+	assert.ErrorContains(t, err, "dreamhost API returned HTTP 500", "expect CreateRecord to return expected error")
 }
 
 func TestCreateRecordInvalidResponse(t *testing.T) {
-	expectedErrContent := "failed to parse response"
-
-	// This won't parse as JSON
-	svr := mockHttpResponse(200, "invalid", nil)
+	// The retired legacy API answers every request with an HTML page and HTTP 200.
+	svr := mockHttpResponse(200, "<!DOCTYPE html>\n<html><title>The DreamHost API!</title></html>", nil)
 	defer svr.Close()
 
-	c, err := NewClient("testApiKey", nil, svr.URL)
+	c, err := NewClient(testKey, nil, svr.URL)
 	assert.Nil(t, err, "expect NewClient err to be nil")
 
-	err = c.CreateRecord(DNSRecordValue{"example.com", "TXT", "testValue"}, "")
-	assert.ErrorContains(t, err, expectedErrContent, "expect CreateRecord to return expected error")
+	err = c.CreateRecord(ctx, testRecord())
+	assert.ErrorContains(t, err, "failed to parse response", "expect CreateRecord to return expected error")
+	assert.ErrorContains(t, err, "The DreamHost API!", "expect the start of the body in the error")
 }
 
 func TestCreateRecordConnectionError(t *testing.T) {
-	expectedErrContent := "HTTP request failed"
 	svr := mockHttpResponse(200, "invalid", nil)
 
 	// Close the server before we make the test request so that the client TCP connection gets rejected
 	svr.Close()
 
-	c, err := NewClient("testApiKey", nil, svr.URL)
+	c, err := NewClient(testKey, nil, svr.URL)
 	assert.Nil(t, err, "expect NewClient err to be nil")
 
-	err = c.CreateRecord(DNSRecordValue{"example.com", "TXT", "testValue"}, "")
-	assert.ErrorContains(t, err, expectedErrContent, "expect CreateRecord to return expected error")
+	err = c.CreateRecord(ctx, testRecord())
+	assert.ErrorContains(t, err, "HTTP request failed", "expect CreateRecord to return expected error")
 }
 
-func TestCreateRecordErrorResponse(t *testing.T) {
-	expectedErrContent := "dreamhost API returned non-successful result"
-
-	// Provide a payload that looks successful, but send a 500 error code
-	svr := mockHttpResponse(200, `{"result":"error","data":"record_already_exists_remove_first"}`, nil)
-	defer svr.Close()
-
-	c, err := NewClient("testApiKey", nil, svr.URL)
-	assert.Nil(t, err, "expect NewClient err to be nil")
-
-	err = c.CreateRecord(DNSRecordValue{"example.com", "TXT", "testValue"}, "")
-	assert.ErrorContains(t, err, expectedErrContent, "expect CreateRecord to return expected error")
-}
-
-func TestCreateRecordReturnsErrorWhenInputsAreMissing(t *testing.T) {
+func TestReturnsErrorWhenInputsAreInvalid(t *testing.T) {
 	c, err := NewClient("test123", nil, "")
 	assert.Nil(t, err, "expect NewClient err to be nil")
 
 	cases := map[DNSRecordValue]string{
-		DNSRecordValue{"", "TXT", "testValue"}:         "DNSRecordValue.Name must not be empty",
-		DNSRecordValue{"example.com", "", "testValue"}: "DNSRecordValue.RecordType must not be empty",
-		DNSRecordValue{"example.com", "TXT", ""}:       "DNSRecordValue.Value must not be empty",
+		{"", "_acme-challenge", "TXT", "testValue"}:          "DNSRecordValue.Zone must not be empty",
+		{"example.com", "", "TXT", "testValue"}:              "DNSRecordValue.Name must not be empty",
+		{"example.com", "_acme-challenge", "", "testValue"}:  "DNSRecordValue.RecordType must be TXT",
+		{"example.com", "_acme-challenge", "A", "testValue"}: "DNSRecordValue.RecordType must be TXT",
+		{"example.com", "_acme-challenge", "TXT", ""}:        "DNSRecordValue.Value must not be empty",
 	}
 
 	for record, expectedError := range cases {
-		err = c.CreateRecord(record, "abc123")
-		assert.ErrorContains(t, err, expectedError, "expect CreateRecord to return expected error")
+		assert.ErrorContains(t, c.CreateRecord(ctx, record), expectedError, "expect CreateRecord to return expected error")
+		assert.ErrorContains(t, c.DeleteRecord(ctx, record), expectedError, "expect DeleteRecord to return expected error")
 	}
 }
 

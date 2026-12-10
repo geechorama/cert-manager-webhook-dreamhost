@@ -15,6 +15,15 @@ back to cert-manager's documentation. I recommend reading the
 [ACME DNS01 Introduction](https://cert-manager.io/docs/configuration/acme/dns01/), and the
 [ACME DNS01 Webhook](https://cert-manager.io/docs/configuration/acme/dns01/webhook/) pages to start with.
 
+1. Create a DreamHost API key at <https://panel.dreamhost.com/?tree=api.dashboard>
+   with the **DNS** scope set to **Full Access** (`dns:read` and `dns:write`).
+
+   > **Keys from before November 2026 do not work.** DreamHost retired its
+   > legacy API (`https://api.dreamhost.com/?key=...&cmd=dns-add_record`) and
+   > replaced it with the [v1 API](https://developers.dreamhost.com), which
+   > needs a new key. Versions of this webhook before 0.3.0 only speak the
+   > legacy API and fail with `failed to parse response: invalid character '<'`.
+
 1. Create a secret with the Dreamhost API key. Write the following YAML
    to a file and apply it with `kubectl apply -f dreamhost-secret.yaml`
     ```
@@ -104,17 +113,36 @@ You can run the test suite against local API/DNS mocks with:
 $ make test
 ```
 
-To run against the real DreamHost API, edit `testdata/dreamhost-solver/secret.yaml`
-and include your real API key. Then run the tests with additional environment variables.
-Replace `subdomain.example.com.` with the actual domain name you want to test. The top
-level domain must be something that is actually registered with your DreamHost account.
-The IP address specified here for `TEST_DNS_SERVER` is the IP address resolved from
-`ns1.dreamhost.com`. It's specified directly here to reduce DNS propagation delay. If
-that IP ever changes you may need to update the command.
+To exercise the DreamHost API client alone against the real API, set an API
+key and a zone on that account. This creates and removes one TXT record,
+`_webhook-live-test.<zone>`, and takes several minutes because DreamHost applies
+DNS changes slowly:
 
 ```bash
-$ TEST_API_URL=https://api.dreamhost.com/ TEST_DNS_SERVER=162.159.26.14:53 TEST_ZONE_NAME=subdomain.example.com. make test
+$ DREAMHOST_TEST_API_KEY=... DREAMHOST_TEST_ZONE=example.com \
+    go test ./internal/dreamhost -run TestLive -v -timeout 30m
 ```
+
+To run cert-manager's whole conformance suite against the real DreamHost API, edit
+`testdata/dreamhost-solver/secret.yaml` and include your real API key. Then run the
+tests with additional environment variables. Replace `example.com.` with a zone that
+is registered with your DreamHost account. The IP address specified here for
+`TEST_DNS_SERVER` is the IP address resolved from `ns1.dreamhost.com`. It's specified
+directly here to reduce DNS propagation delay. If that IP ever changes you may need
+to update the command.
+
+```bash
+$ TEST_API_URL=https://api.dreamhost.com/ TEST_DNS_SERVER=162.159.26.14:53 TEST_ZONE_NAME=example.com. make test
+```
+
+### How records are written
+
+The v1 API applies DNS writes asynchronously and can take several minutes. The
+solver creates the TXT record, waits up to 30 seconds for the task behind it in
+case it fails quickly, and then returns: cert-manager's own propagation check
+waits for the record to appear before asking the ACME server to validate. A
+record that already exists counts as presented, and cleaning up a record that is
+already gone counts as cleaned up.
 
 ## Releasing
 
